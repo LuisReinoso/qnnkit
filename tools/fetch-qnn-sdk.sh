@@ -5,10 +5,10 @@
 # this script copies them from a local Qualcomm AI Engine Direct (QAIRT) SDK, which
 # is a free download from Qualcomm. Run it once after cloning, then build.
 #
-#   QNN_SDK_ROOT=/opt/qcom/aistack/qairt/2.31.0.250130 ./tools/fetch-qnn-sdk.sh
+#   QNN_SDK_ROOT=/opt/qcom/aistack/qairt/2.45.0.260326 ./tools/fetch-qnn-sdk.sh
 #
 # If QNN_SDK_ROOT is unset it auto-detects the newest /opt/qcom/aistack/qairt/*.
-# Tested against QAIRT 2.31.x (Hexagon v68..v79). Other versions should work but
+# Tested against QAIRT 2.31.x and 2.45.0 (Hexagon v68..v79). Other versions should work but
 # are not guaranteed.
 
 set -euo pipefail

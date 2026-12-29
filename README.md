@@ -34,8 +34,8 @@ NOT committed here. Fetch them once from a local Qualcomm AI Engine Direct (QAIR
 which is a free download from Qualcomm:
 
 ```bash
-# point at your SDK, or let it auto-detect /opt/qcom/aistack/qairt/*
-QNN_SDK_ROOT=/opt/qcom/aistack/qairt/2.31.0.250130 ./tools/fetch-qnn-sdk.sh
+# point at your SDK, or let it auto-detect /opt/qcom/aistack/qairt/* (built and tested with 2.45.0)
+QNN_SDK_ROOT=/opt/qcom/aistack/qairt/2.45.0.260326 ./tools/fetch-qnn-sdk.sh
 ```
 
 Then build the AAR and publish it to your local Maven:
@@ -119,7 +119,13 @@ try (QnnSession dec = Npu.openContext(ctx, new File(dir, "decoder.bin"))) {
 
 `tools/hostsim/run.sh` builds the JNI for Linux x86_64 and runs it against the HTP simulator in
 the QAIRT SDK. It checks results, caching and open/close, not speed, FastRPC or Android
-permissions. The script's header says what it needs.
+permissions. Run the fetch step above first, with the same SDK:
+
+```bash
+QNN_SDK_ROOT=/path/to/qairt/2.45.0.260326 QAIRT_PY=/path/to/python-with-numpy-and-onnx tools/hostsim/run.sh
+```
+
+It ends with `ALL PASSED`. The script's header has the rest of the requirements.
 
 ## Scope and limits
 
