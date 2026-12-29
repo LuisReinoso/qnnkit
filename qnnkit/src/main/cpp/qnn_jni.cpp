@@ -1,8 +1,8 @@
 // qnnkit - reusable raw-QNN inference for Android (Qualcomm Hexagon NPU).
 //
-// JNI backing io.qnnkit.QnnNative. Two entry points:
+// JNI backing io.qnnkit.QnnNative:
 //   probe(libDir, socModel)  -> a human-readable device-create diagnostic
-//   run(libDir, modelPath, isDlc, backend, cachePath, graphName, socModel, in) -> out
+//   open(...) / execute(handle, in) / close(handle)  -> a model kept on the NPU
 //
 // One code path serves both a QNN model .so (qnn-onnx-converter output) and a
 // QAIRT DLC (qairt-converter output, loaded via libQnnModelDlc.so). Float graphs
@@ -13,6 +13,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <cstdarg>
@@ -31,20 +32,9 @@
 #include "QNN/HTP/QnnHtpGraph.h"
 #include "QNN/System/QnnSystemContext.h"
 
-#include "SampleApp.hpp"
-#include "Utils/DynamicLoadUtil.hpp"
-#include "Utils/IOTensor.hpp"
-#include "WrapperUtils/QnnWrapperUtils.hpp"
-#include "QnnTypeMacros.hpp"
+#include "qnn_runtime.hpp"
 
-using namespace qnn::tools;
-
-#define TAG "qnnkit"
-
-static void qnnLog(const char* fmt, QnnLog_Level_t lvl, uint64_t ts, va_list ap) {
-  char b[1024]; vsnprintf(b, sizeof(b), fmt, ap);
-  __android_log_print(ANDROID_LOG_INFO, "QnnLib", "%s", b);
-}
+using namespace qnnkit;
 
 typedef Qnn_ErrorHandle_t (*GetProvidersFn)(const QnnInterface_t***, uint32_t*);
 
@@ -54,26 +44,6 @@ typedef qnn_wrapper_api::ModelError_t (*ComposeFromDlcFn)(
     Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYPE, Qnn_ContextHandle_t,
     const qnn_wrapper_api::GraphConfigInfo_t**, const char*, const uint32_t,
     qnn_wrapper_api::GraphInfo_t***, uint32_t*, bool, QnnLog_Callback_t, QnnLog_Level_t);
-
-// Frees the per-call QNN handles on EVERY return path. Without this the context
-// (which holds the graph's DSP memory) leaks each call, so the 2nd big-model run
-// fails to allocate on the NPU -> graphExecute returns 6001 (MEM_ALLOC). Holds
-// pointers so the handles can be created after the guard is armed.
-namespace {
-struct QnnScope {
-  QNN_INTERFACE_VER_TYPE* itf;
-  Qnn_ContextHandle_t* ctx;
-  Qnn_DeviceHandle_t* dev;
-  Qnn_BackendHandle_t* bk;
-  Qnn_LogHandle_t* logH;
-  ~QnnScope() {
-    if (ctx && *ctx && itf->contextFree)  itf->contextFree(*ctx, nullptr);
-    if (dev && *dev && itf->deviceFree)    itf->deviceFree(*dev);
-    if (bk  && *bk  && itf->backendFree)   itf->backendFree(*bk);
-    if (logH && *logH && itf->logFree)     itf->logFree(*logH);
-  }
-};
-}
 
 // Points the CDSP at the app's native lib dir (where the Hexagon skels live) and
 // preloads the vendor FastRPC lib by full path with RTLD_GLOBAL - the app linker
@@ -161,134 +131,136 @@ Java_io_qnnkit_QnnNative_probe(JNIEnv* env, jclass, jstring jlibdir, jint jsoc) 
 }
 
 // ---------------------------------------------------------------------------
-// run: one forward pass on the NPU. Loads the model (.so graph or DLC), finalizes
-// in FP16 (context-binary cached), executes, returns the first output's floats.
+// Models: load the graph (.so or DLC), finalized in FP16 and cached as a context binary,
+// and keep it on the NPU until closed.
 // ---------------------------------------------------------------------------
-extern "C" JNIEXPORT jfloatArray JNICALL
-Java_io_qnnkit_QnnNative_run(JNIEnv* env, jclass,
-    jstring jlibdir, jstring jmodel, jboolean jIsDlc, jstring jbackend,
-    jstring jcache, jstring jgraph, jint jsoc, jfloatArray jinput) {
-  const char* libdir  = env->GetStringUTFChars(jlibdir, nullptr);
-  const char* modelPath = env->GetStringUTFChars(jmodel, nullptr);
-  const char* backend = env->GetStringUTFChars(jbackend, nullptr);
-  const char* cachePath = env->GetStringUTFChars(jcache, nullptr);
-  const char* graphName = env->GetStringUTFChars(jgraph, nullptr);
-  bool isDlc = (jIsDlc == JNI_TRUE);
-  int socModel = (int)jsoc;
+static bool writeCache(Runtime* rt, Graph* g, const std::string& path) {
+  auto& itf = rt->qfp.qnnInterface;
+  Qnn_ContextBinarySize_t size = 0, written = 0;
+  if (itf.contextGetBinarySize(g->context, &size) != QNN_SUCCESS || size == 0) return false;
+  std::vector<uint8_t> buf(size);
+  if (itf.contextGetBinary(g->context, buf.data(), size, &written) != QNN_SUCCESS) return false;
+  // Rename into place, so an interrupted write never leaves a truncated cache.
+  std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  bool ok = fwrite(buf.data(), 1, written, f) == written;
+  ok = fclose(f) == 0 && ok;
+  if (ok && rename(tmp.c_str(), path.c_str()) == 0) return true;
+  remove(tmp.c_str());
+  return false;
+}
 
-  prepareDsp(libdir);
+// Composes and finalizes the graph from its model library.
+static bool composeModel(Runtime* rt, const char* libdir, const char* modelPath, bool isDlc,
+                         const char* graphName, Graph* g) {
+  auto& itf = rt->qfp.qnnInterface;
+  // A DLC goes through the shared DLC loader; a .so is itself the model library.
+  std::string lib = isDlc ? std::string(libdir) + "/libQnnModelDlc.so" : std::string(modelPath);
+  void* h = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!h) { fail("dlopen %s: %s", lib.c_str(), dlerror()); return false; }
+  void* compose = dlsym(h, isDlc ? "QnnModel_composeGraphsFromDlc" : "QnnModel_composeGraphs");
+  if (!compose) { fail("no compose function in %s", lib.c_str()); return false; }
 
-  // The lib to hand to getQnnFunctionPointers: for a DLC it's the shared DLC
-  // loader (dlcPath is passed to composeFromDlc); for a .so it's the model itself.
-  std::string modelLib = isDlc ? (std::string(libdir) + "/libQnnModelDlc.so") : std::string(modelPath);
-  sample_app::QnnFunctionPointers qfp{};
-  void* beH = nullptr; void* modelH = nullptr;
-  if (dynamicloadutil::getQnnFunctionPointers(backend, modelLib, &qfp, &beH, true, &modelH)
-      != dynamicloadutil::StatusCode::SUCCESS) {
-    __android_log_print(ANDROID_LOG_ERROR, TAG, "getFnPtrs fail"); return nullptr; }
-  dynamicloadutil::getQnnSystemFunctionPointers(std::string(libdir) + "/libQnnSystem.so", &qfp);
-  auto itf = qfp.qnnInterface;
+  Qnn_ErrorHandle_t e = itf.contextCreate(rt->backend, rt->device, nullptr, &g->context);
+  if (e != QNN_SUCCESS) { fail("contextCreate failed (err %llu)", (unsigned long long)e); return false; }
 
-  ComposeFromDlcFn composeDlc = nullptr;
-  if (isDlc) {
-    composeDlc = (ComposeFromDlcFn) dlsym(modelH, "QnnModel_composeGraphsFromDlc");
-    if (!composeDlc) { __android_log_print(ANDROID_LOG_ERROR, TAG, "no composeGraphsFromDlc"); return nullptr; }
+  QnnHtpGraph_CustomConfig_t hp{}; hp.option = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION; hp.precision = QNN_PRECISION_FLOAT16;
+  QnnGraph_Config_t g0{}; g0.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM; g0.customConfig = &hp;
+  QnnHtpGraph_CustomConfig_t ho{}; ho.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
+  ho.optimizationOption.type = QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG; ho.optimizationOption.floatValue = 3;
+  QnnGraph_Config_t g1{}; g1.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM; g1.customConfig = &ho;
+  const QnnGraph_Config_t* gc[] = { &g0, &g1, nullptr };
+  qnn_wrapper_api::GraphConfigInfo_t gci{}; gci.graphName = (char*)graphName; gci.graphConfigs = gc;
+  const qnn_wrapper_api::GraphConfigInfo_t* gcis[] = { &gci, nullptr };
+
+  qnn_wrapper_api::ModelError_t me = isDlc
+      ? ((ComposeFromDlcFn)compose)(rt->backend, itf, g->context, gcis, modelPath, 1, &g->graphs,
+                                    &g->numGraphs, false, qnnLog, QNN_LOG_LEVEL_ERROR)
+      : ((sample_app::ComposeGraphsFnHandleType_t)compose)(rt->backend, itf, g->context, gcis, 1, &g->graphs,
+                                    &g->numGraphs, false, qnnLog, QNN_LOG_LEVEL_ERROR);
+  if (me != qnn_wrapper_api::MODEL_NO_ERROR || g->numGraphs == 0) {
+    fail("composing %s failed (err %d)", modelPath, (int)me);
+    return false;
   }
+  e = itf.graphFinalize(g->info().graph, nullptr, nullptr);
+  LOGI("finalize=%lld graph=%s", (long long)e, g->info().graphName);
+  if (e != QNN_SUCCESS) { fail("graphFinalize failed (err %llu)", (unsigned long long)e); return false; }
+  return true;
+}
 
-  Qnn_LogHandle_t logH = nullptr;
-  Qnn_BackendHandle_t bk = nullptr;
-  Qnn_DeviceHandle_t dev = nullptr;
-  Qnn_ContextHandle_t ctx = nullptr;
-  QnnScope _scope{&itf, &ctx, &dev, &bk, &logH};   // frees these on every return path
+static double msSince(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
 
-  itf.logCreate(qnnLog, QNN_LOG_LEVEL_ERROR, &logH);
-  if (itf.backendCreate(logH, nullptr, &bk) != QNN_SUCCESS) return nullptr;
-
-  QnnHtpDevice_CustomConfig_t soc{}, pd{}; QnnDevice_Config_t cSoc{}, cPd{};
-  std::vector<const QnnDevice_Config_t*> cfgs;
-  deviceConfigs(socModel, soc, pd, cSoc, cPd, cfgs);
-  if (itf.deviceCreate(logH, cfgs.data(), &dev) != QNN_SUCCESS) return nullptr;
-
-  qnn_wrapper_api::GraphInfo_t** graphs = nullptr; uint32_t num = 0;
-  bool cached = false; Qnn_ErrorHandle_t e = QNN_SUCCESS;
-
-  // Fast path: load the finalized graph from the cached context binary.
-  FILE* cf = fopen(cachePath, "rb");
-  if (cf) {
-    fseek(cf, 0, SEEK_END); long sz = ftell(cf); fseek(cf, 0, SEEK_SET);
-    std::vector<uint8_t> buf(sz > 0 ? sz : 0);
-    bool ok = sz > 0 && fread(buf.data(), 1, sz, cf) == (size_t)sz; fclose(cf);
-    if (ok && qfp.qnnSystemInterface.systemContextCreate) {
-      QnnSystemContext_Handle_t sysCtx = nullptr;
-      if (qfp.qnnSystemInterface.systemContextCreate(&sysCtx) == QNN_SUCCESS) {
-        const QnnSystemContext_BinaryInfo_t* bi = nullptr; Qnn_ContextBinarySize_t bsz = 0;
-        if (qfp.qnnSystemInterface.systemContextGetBinaryInfo(sysCtx, buf.data(), buf.size(), &bi, &bsz) == QNN_SUCCESS &&
-            sample_app::copyMetadataToGraphsInfo(bi, graphs, num) &&
-            itf.contextCreateFromBinary(bk, dev, nullptr, buf.data(), buf.size(), &ctx, nullptr) == QNN_SUCCESS) {
-          for (uint32_t i = 0; i < num; i++) itf.graphRetrieve(ctx, (*graphs)[i].graphName, &(*graphs)[i].graph);
-          cached = true;
-        }
-        qfp.qnnSystemInterface.systemContextFree(sysCtx);
-      }
-    }
-  }
-
-  // Slow path: compose + finalize the graph, then persist the context binary.
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_qnnkit_QnnNative_open(JNIEnv* env, jclass, jstring jlibdir, jstring jmodel, jboolean jIsDlc,
+                              jstring jcache, jstring jgraph, jint socModel) {
+  auto str = [env](jstring j) {
+    const char* c = env->GetStringUTFChars(j, nullptr);
+    std::string s(c);
+    env->ReleaseStringUTFChars(j, c);
+    return s;
+  };
+  std::string libdir = str(jlibdir), model = str(jmodel), cache = str(jcache), graph = str(jgraph);
+  auto t0 = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(gLock);
+  gLastError.clear();
+  Runtime* rt = acquireRuntime(libdir.c_str(), (int)socModel);
+  if (!rt) return 0;
+  auto* g = new Graph();
+  bool cached = access(cache.c_str(), R_OK) == 0 && loadContextBinary(rt, cache.c_str(), g);
+  bool ok = cached;
   if (!cached) {
-    if (itf.contextCreate(bk, dev, nullptr, &ctx) != QNN_SUCCESS) return nullptr;
-    QnnHtpGraph_CustomConfig_t hp{}; hp.option = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION; hp.precision = QNN_PRECISION_FLOAT16;
-    QnnGraph_Config_t g0{}; g0.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM; g0.customConfig = &hp;
-    QnnHtpGraph_CustomConfig_t ho{}; ho.option = QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION;
-    ho.optimizationOption.type = QNN_HTP_GRAPH_OPTIMIZATION_TYPE_FINALIZE_OPTIMIZATION_FLAG; ho.optimizationOption.floatValue = 3;
-    QnnGraph_Config_t g1{}; g1.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM; g1.customConfig = &ho;
-    const QnnGraph_Config_t* gc[] = { &g0, &g1, nullptr };
-    qnn_wrapper_api::GraphConfigInfo_t gci{}; gci.graphName = (char*)graphName; gci.graphConfigs = gc;
-    const qnn_wrapper_api::GraphConfigInfo_t* gcis[] = { &gci, nullptr };
-
-    qnn_wrapper_api::ModelError_t me;
-    if (isDlc)
-      me = composeDlc(bk, itf, ctx, gcis, modelPath, 1, &graphs, &num, false, qnnLog, QNN_LOG_LEVEL_ERROR);
-    else
-      me = qfp.composeGraphsFnHandle(bk, itf, ctx, gcis, 1, &graphs, &num, false, qnnLog, QNN_LOG_LEVEL_ERROR);
-    if (me != qnn_wrapper_api::MODEL_NO_ERROR || num == 0) return nullptr;
-
-    e = itf.graphFinalize((*graphs)[0].graph, nullptr, nullptr);
-    __android_log_print(ANDROID_LOG_INFO, TAG, "finalize=%lld graph=%s", (long long)e, (*graphs)[0].graphName);
-    if (e != QNN_SUCCESS) return nullptr;
-
-    Qnn_ContextBinarySize_t req = 0;
-    if (itf.contextGetBinarySize && itf.contextGetBinarySize(ctx, &req) == QNN_SUCCESS && req > 0) {
-      std::vector<uint8_t> ob(req); Qnn_ContextBinarySize_t wr = 0;
-      if (itf.contextGetBinary(ctx, ob.data(), req, &wr) == QNN_SUCCESS) {
-        FILE* wf = fopen(cachePath, "wb"); if (wf) { fwrite(ob.data(), 1, wr, wf); fclose(wf); }
-      }
-    }
+    gLastError.clear();  // an unusable cache is not an error: rebuild it
+    ok = composeModel(rt, libdir.c_str(), model.c_str(), jIsDlc == JNI_TRUE, graph.c_str(), g);
+    if (ok && !writeCache(rt, g, cache)) LOGE("could not write cache %s", cache.c_str());
   }
-
-  qnn_wrapper_api::GraphInfo_t& g = (*graphs)[0];
-  iotensor::IOTensor io;
-  Qnn_Tensor_t* inputs = nullptr; Qnn_Tensor_t* outputs = nullptr;
-  if (io.setupInputAndOutputTensors(&inputs, &outputs, g) != iotensor::StatusCode::SUCCESS) return nullptr;
-
-  jsize inLen = env->GetArrayLength(jinput);
-  jfloat* inData = env->GetFloatArrayElements(jinput, nullptr);
-  { auto b = QNN_TENSOR_GET_CLIENT_BUF(&inputs[0]); size_t cap = b.dataSize / sizeof(float);
-    memcpy(b.data, inData, (((size_t)inLen < cap) ? (size_t)inLen : cap) * sizeof(float)); }
-  env->ReleaseFloatArrayElements(jinput, inData, JNI_ABORT);
-
-  auto a = std::chrono::steady_clock::now();
-  e = itf.graphExecute(g.graph, inputs, g.numInputTensors, outputs, g.numOutputTensors, nullptr, nullptr);
-  double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-  __android_log_print(ANDROID_LOG_INFO, TAG, "run[%s] cached=%d execute=%lld (%.1f ms)",
-                      graphName, cached ? 1 : 0, (long long)e, ms);
-
-  jfloatArray result = nullptr;
-  if (e == QNN_SUCCESS) {
-    auto ob = QNN_TENSOR_GET_CLIENT_BUF(&outputs[0]);
-    size_t outN = ob.dataSize / sizeof(float);
-    result = env->NewFloatArray(outN);
-    env->SetFloatArrayRegion(result, 0, outN, (float*)ob.data);
+  ok = ok && setupGraphTensors(g);
+  if (ok && (g->info().numInputTensors == 0 || g->info().numOutputTensors == 0 ||
+             QNN_TENSOR_GET_DATA_TYPE(&g->inputs[0]) != QNN_DATATYPE_FLOAT_32 ||
+             QNN_TENSOR_GET_DATA_TYPE(&g->outputs[0]) != QNN_DATATYPE_FLOAT_32)) {
+    fail("QnnModel needs float32 input and output: %s", graph.c_str());
+    ok = false;
   }
-  io.tearDownInputAndOutputTensors(inputs, outputs, g.numInputTensors, g.numOutputTensors);
+  if (!ok) {
+    freeGraph(rt, g);
+    delete g;
+    releaseRuntime();
+    return 0;
+  }
+  LOGI("open[%s] cached=%d (%.1f ms)", graph.c_str(), cached ? 1 : 0, msSince(t0));
+  return reinterpret_cast<jlong>(g);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_qnnkit_QnnNative_inputLength(JNIEnv*, jclass, jlong h) {
+  auto* g = reinterpret_cast<Graph*>(h);
+  return (jint)(QNN_TENSOR_GET_CLIENT_BUF(&g->inputs[0]).dataSize / sizeof(float));
+}
+
+// The caller (QnnModel) checks that the input has inputLength() floats.
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_io_qnnkit_QnnNative_execute(JNIEnv* env, jclass, jlong h, jfloatArray jinput) {
+  auto* g = reinterpret_cast<Graph*>(h);
+  env->GetFloatArrayRegion(jinput, 0, env->GetArrayLength(jinput),
+                           (jfloat*)QNN_TENSOR_GET_CLIENT_BUF(&g->inputs[0]).data);
+  auto t0 = std::chrono::steady_clock::now();
+  Qnn_ErrorHandle_t e = executeGraph(gRt, g);
+  LOGI("run[%s] execute=%lld (%.1f ms)", g->info().graphName, (long long)e, msSince(t0));
+  if (e != QNN_SUCCESS) return nullptr;
+  auto out = QNN_TENSOR_GET_CLIENT_BUF(&g->outputs[0]);
+  jsize n = (jsize)(out.dataSize / sizeof(float));
+  jfloatArray result = env->NewFloatArray(n);
+  if (result) env->SetFloatArrayRegion(result, 0, n, (const jfloat*)out.data);
   return result;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_qnnkit_QnnNative_close(JNIEnv*, jclass, jlong h) {
+  std::lock_guard<std::mutex> lock(gLock);
+  auto* g = reinterpret_cast<Graph*>(h);
+  freeGraph(gRt, g);
+  delete g;
+  releaseRuntime();
 }

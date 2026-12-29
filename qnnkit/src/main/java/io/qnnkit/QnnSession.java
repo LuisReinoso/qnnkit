@@ -15,7 +15,9 @@ import java.util.Arrays;
  * with the same QAIRT version as the runtime bundled here. Graphs can have any number of
  * named inputs and outputs: write inputs into {@link #input(String)}, call {@link #execute()},
  * read {@link #output(String)}. Both are direct buffers over the tensors' own memory, in
- * native byte order. A session is not thread safe; serialize calls on it.
+ * native byte order. Calls are serialized, so {@link #close()} waits for a running
+ * {@link #execute()}, but the buffers are shared memory: do not touch them from another thread
+ * during execute, nor after close.
  *
  * <pre>{@code
  * try (QnnSession enc = Npu.openContext(ctx, new File(dir, "encoder.bin"))) {
@@ -52,37 +54,37 @@ public final class QnnSession implements Closeable {
 
   public String[] outputNames() { return outNames.clone(); }
 
-  public int[] inputShape(String name) { return nativeDims(handle, false, index(inNames, name)); }
+  public synchronized int[] inputShape(String name) { return nativeDims(handle, false, index(inNames, name)); }
 
-  public int[] outputShape(String name) { return nativeDims(handle, true, index(outNames, name)); }
+  public synchronized int[] outputShape(String name) { return nativeDims(handle, true, index(outNames, name)); }
 
-  public int inputDataType(String name) { return nativeDataType(handle, false, index(inNames, name)); }
+  public synchronized int inputDataType(String name) { return nativeDataType(handle, false, index(inNames, name)); }
 
-  public int outputDataType(String name) { return nativeDataType(handle, true, index(outNames, name)); }
+  public synchronized int outputDataType(String name) { return nativeDataType(handle, true, index(outNames, name)); }
 
   /** The input tensor's memory, positioned at 0. */
-  public ByteBuffer input(String name) {
+  public synchronized ByteBuffer input(String name) {
     ByteBuffer b = inBufs[index(inNames, name)];
     b.clear();
     return b;
   }
 
   /** The output tensor's memory, positioned at 0; valid after a successful {@link #execute()}. */
-  public ByteBuffer output(String name) {
+  public synchronized ByteBuffer output(String name) {
     ByteBuffer b = outBufs[index(outNames, name)];
     b.clear();
     return b;
   }
 
   /** Runs the graph on the current inputs. False on failure (error code in logcat). */
-  public boolean execute() {
+  public synchronized boolean execute() {
     check();
     int err = nativeExecute(handle);
     if (err != 0) android.util.Log.e("qnnkit", "graphExecute failed: " + err);
     return err == 0;
   }
 
-  @Override public void close() {
+  @Override public synchronized void close() {
     if (handle != 0) {
       nativeClose(handle);
       handle = 0;

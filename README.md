@@ -12,7 +12,7 @@ and freeing the per-call handles so a second run does not run out of NPU memory.
 ## What you get
 
 - `io.qnnkit.Npu` - load a model and check availability.
-- `io.qnnkit.QnnModel` - `float[] run(float[] input)` on the NPU.
+- `io.qnnkit.QnnModel` - `float[] run(float[] input)` on the NPU, one-shot or kept open.
 - `io.qnnkit.SocInfo` - runtime SoC detection (Qualcomm? which chip? which QNN SoC id?).
 - All the QNN runtime `.so` (HTP + skels V68..V79 + System + ModelDlc) bundled in the AAR,
   plus the `uses-native-library` / `extractNativeLibs` manifest entries your app inherits.
@@ -50,7 +50,7 @@ The build fails early with a clear message if the fetch step has not run.
 // settings.gradle.kts  ->  dependencyResolutionManagement { repositories { mavenLocal() } }
 // app/build.gradle.kts
 dependencies {
-  implementation("io.qnnkit:qnnkit:0.1.0")
+  implementation("io.qnnkit:qnnkit:0.3.0")
 }
 
 // Keep native libs extracted to disk so the CDSP can load the Hexagon skel:
@@ -73,8 +73,19 @@ if (Npu.isAvailable(ctx)) {
 ```
 
 First `run` composes and finalizes on the NPU (a few seconds) and writes a context
-binary next to the cache dir; later runs load that and skip the finalize. The cache is
-keyed by the model file size, so swapping a model file re-finalizes automatically.
+binary to the cache dir; later runs load that and skip the finalize. The cache is rebuilt
+when the model or the QNN runtime changes, not on every app update.
+
+Each `run` on its own loads the model, executes it and frees the NPU. To run a model several
+times in a row, open it first, so that only the first call pays for the load:
+
+```java
+try (QnnModel rec = Npu.loadSo(ctx, "librecognizer.so", "recognizer").open()) {
+  for (float[] line : lines) use(rec.run(line));
+}   // NPU memory is freed here
+```
+
+An input whose length does not match the graph throws `IllegalArgumentException`.
 
 ## SoC support
 
@@ -104,10 +115,16 @@ try (QnnSession dec = Npu.openContext(ctx, new File(dir, "decoder.bin"))) {
 - `QnnSession.lastError()` says which QNN step failed and with which error code.
 - Load is a memory map of the file, so hundreds of MB do not pass through the Java heap.
 
+## Testing without a phone
+
+`tools/hostsim/run.sh` builds the JNI for Linux x86_64 and runs it against the HTP simulator in
+the QAIRT SDK. It checks results, caching and open/close, not speed, FastRPC or Android
+permissions. The script's header says what it needs.
+
 ## Scope and limits
 
-- `QnnModel.run` (DLC / model .so): one input tensor and one output tensor per call, handles
-  created and freed per call. Use `QnnSession` for multi input/output or repeated calls.
+- `QnnModel` (DLC / model .so): one float32 input tensor and one float32 output tensor. Use
+  `QnnSession` for multi input/output or other data types.
 - arm64-v8a only. Float graphs run in FP16 on the HTP.
 
 ## License

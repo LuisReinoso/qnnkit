@@ -11,17 +11,24 @@ final class QnnNative {
   static native String probe(String libDir, int socModel);
 
   /**
-   * One forward pass on the NPU.
+   * Loads a model onto the NPU.
    *
    * @param libDir    app native lib dir (getApplicationInfo().nativeLibraryDir)
    * @param modelPath a QAIRT DLC path (isDlc=true) or a QNN model .so path (isDlc=false)
    * @param isDlc     true to load via libQnnModelDlc.so, false for a .so graph
-   * @param backend   path to libQnnHtp.so
    * @param cachePath where to read/write the finalized context binary
    * @param graphName the graph name inside the model (also keys the FP16 config)
    * @param socModel  QNN SoC id, or 0 to auto-detect
-   * @return first output tensor's floats, or null on failure (logcat tag "qnnkit")
+   * @return a handle for the calls below, or 0 on failure (logcat tag "qnnkit")
    */
-  static native float[] run(String libDir, String modelPath, boolean isDlc, String backend,
-                            String cachePath, String graphName, int socModel, float[] input);
+  static native long open(String libDir, String modelPath, boolean isDlc, String cachePath,
+                          String graphName, int socModel);
+
+  /** Floats in the first input tensor. */
+  static native int inputLength(long handle);
+
+  /** First output tensor's floats, or null on failure. input must have inputLength floats. */
+  static native float[] execute(long handle, float[] input);
+
+  static native void close(long handle);
 }

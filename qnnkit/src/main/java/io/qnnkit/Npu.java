@@ -1,11 +1,18 @@
 package io.qnnkit;
 
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Entry point for running models on the Qualcomm Hexagon NPU, offline, inside your
@@ -20,8 +27,8 @@ import java.io.OutputStream;
  * }</pre>
  *
  * The SoC is detected at runtime ({@link SocInfo}); on unknown Snapdragons the HTP
- * auto-detects the chip. The context binary is cached per model (keyed by the model
- * file size), so swapping a model file re-finalizes automatically.
+ * auto-detects the chip. The context binary is cached per model and rebuilt when the
+ * model or the QNN runtime changes.
  */
 public final class Npu {
   private Npu() {}
@@ -46,8 +53,8 @@ public final class Npu {
    */
   public static QnnModel loadDlc(Context c, String dlc, String graphName) {
     String path = resolve(c, dlc);
-    return new QnnModel(libDir(c), path, true, backend(c),
-        cacheFor(c, graphName, path), graphName, SocInfo.detect().qnnSocModel);
+    return new QnnModel(libDir(c), path, true,
+        cacheFor(c, graphName, path, isFile(dlc) ? null : "assets/" + dlc), graphName, SocInfo.detect().qnnSocModel);
   }
 
   /**
@@ -56,8 +63,8 @@ public final class Npu {
    */
   public static QnnModel loadSo(Context c, String soFileName, String graphName) {
     String path = new File(libDir(c), soFileName).getAbsolutePath();
-    return new QnnModel(libDir(c), path, false, backend(c),
-        cacheFor(c, graphName, path), graphName, SocInfo.detect().qnnSocModel);
+    return new QnnModel(libDir(c), path, false,
+        cacheFor(c, graphName, path, "lib/arm64-v8a/" + soFileName), graphName, SocInfo.detect().qnnSocModel);
   }
 
   /**
@@ -74,15 +81,46 @@ public final class Npu {
     return c.getApplicationInfo().nativeLibraryDir;
   }
 
-  private static String backend(Context c) {
-    return new File(libDir(c), "libQnnHtp.so").getAbsolutePath();
+  /**
+   * Where the finalized context binary of a model lives. Retrained weights often leave the
+   * file size unchanged, so packaged models are told apart by their checksum in the APK (free
+   * to read, and stable across app updates that do not touch the model: finalizing can take
+   * most of a minute) and the app's own files by their modified time.
+   */
+  private static String cacheFor(Context c, String graphName, String modelPath, String entry) {
+    File model = new File(modelPath);
+    // The native lib dir changes on every install, so packaged models go by entry name.
+    String id = entry != null ? entry : modelPath;
+    String prefix = "qnnkit_" + safe(graphName) + "_" + Integer.toHexString(id.hashCode()) + "_";
+    String version = entry != null ? apkChecksum(c, entry) : Long.toHexString(model.lastModified());
+    String name = prefix + model.length() + "_" + version
+        + "_" + apkChecksum(c, "lib/arm64-v8a/libQnnHtp.so") + ".bin";
+    // Binaries of previous versions of this same model are never read again.
+    File[] old = c.getCacheDir().listFiles((dir, n) -> n.startsWith(prefix) && !n.equals(name));
+    if (old != null) for (File f : old) f.delete();
+    return new File(c.getCacheDir(), name).getAbsolutePath();
   }
 
-  /** Cache path keyed by graph + model file size, so a changed model re-finalizes. */
-  private static String cacheFor(Context c, String graphName, String modelPath) {
-    long fp = new File(modelPath).length();
-    return new File(c.getCacheDir(), "qnnkit_" + safe(graphName) + "_" + fp + ".bin")
-        .getAbsolutePath();
+  /** CRC of a file inside the installed APK(s); the install time if it is not in any. */
+  private static String apkChecksum(Context c, String entry) {
+    ApplicationInfo app = c.getApplicationInfo();
+    List<String> apks = new ArrayList<>();
+    apks.add(app.sourceDir);
+    if (app.splitSourceDirs != null) apks.addAll(Arrays.asList(app.splitSourceDirs));
+    for (String apk : apks) {
+      try (ZipFile zip = new ZipFile(apk)) {
+        ZipEntry e = zip.getEntry(entry);
+        if (e != null) return Long.toHexString(e.getCrc());
+      } catch (IOException e) {
+        // Unreadable: fall through to the install time.
+      }
+    }
+    return "t" + Long.toHexString(new File(app.sourceDir).lastModified());
+  }
+
+  private static boolean isFile(String name) {
+    File f = new File(name);
+    return f.isAbsolute() && f.exists();
   }
 
   /** Absolute path if {@code name} points at a file; otherwise copy the asset to
